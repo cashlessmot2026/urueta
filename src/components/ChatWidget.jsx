@@ -136,7 +136,7 @@ export default function ChatWidget({ onAction, whatsappHref, whatsapp, content }
     setBusy(true);
     try {
       if (!hasSupabase) throw new Error("sin conexión");
-      const { data, error: err } = await supabase.functions.invoke("gemini-chat", {
+      const call = supabase.functions.invoke("gemini-chat", {
         body: {
           message: userMsg.text,
           history: messages.slice(1).slice(-14).map((m) => ({ role: m.role, text: m.text })),
@@ -147,6 +147,9 @@ export default function ChatWidget({ onAction, whatsappHref, whatsapp, content }
           fallback_content: compactContent(),
         },
       });
+      // Nunca dejar al paciente esperando indefinidamente
+      const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 120_000));
+      const { data, error: err } = await Promise.race([call, timeout]);
       if (err) {
         let msg = "";
         try { msg = (await err.context?.json?.())?.error || ""; } catch { /* */ }
@@ -158,7 +161,8 @@ export default function ChatWidget({ onAction, whatsappHref, whatsapp, content }
       if (imgs.length) setPending(imgs); // devuelve las fotos para reintentar
       setMessages((v) => [...v, {
         role: "model",
-        text: (ex?.message && !/fetch|sin conexión|Function|non-2xx/i.test(ex.message) ? ex.message + "\n" : "") +
+        text: ex?.message === "timeout" ? "La respuesta está tardando demasiado. Intenta de nuevo en un momento, o pide tu cita con el botón **Agendar**." :
+          (ex?.message && !/fetch|sin conexión|Function|non-2xx/i.test(ex.message) ? ex.message + "\n" : "") +
           "Ahora no puedo responder. Puedes pedir tu cita con el botón **Agendar** o escribirnos por WhatsApp.",
         fallback: true,
       }]);

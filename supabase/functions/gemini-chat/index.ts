@@ -263,28 +263,48 @@ Deno.serve(async (req) => {
     const envModel = (Deno.env.get("GEMINI_MODEL") || "").trim().replace(/^models\//, "");
     const models = [...new Set([envModel, "gemini-3.8-flash", "gemini-flash-latest"].filter(Boolean))];
     let mi = 0;
+    // Razonamiento bajo = respuestas rápidas. Si el modelo no acepta el parámetro, se quita.
+    let useThinking = true;
+    // Supabase corta la función a los ~150 s: se responde siempre antes de 110 s.
+    const deadline = Date.now() + 110_000;
     const callGemini = () => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${models[mi]}:generateContent`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      signal: AbortSignal.timeout(Math.max(5_000, Math.min(45_000, deadline - Date.now()))),
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: systemPrompt(site) }] },
         contents,
         tools,
-        // Los modelos recientes "piensan" antes de responder: se deja margen de tokens
-        // y la temperatura por defecto que recomienda Google.
-        generationConfig: { maxOutputTokens: 8192 },
+        generationConfig: {
+          maxOutputTokens: 2048,
+          ...(useThinking ? { thinkingConfig: { thinkingLevel: "low" } } : {}),
+        },
       }),
     });
 
     let reply = "";
-    for (let step = 0; step < 6; step++) {
-      let res = await callGemini();
-      let result = await res.json();
-      while (res.status === 404 && mi < models.length - 1) {
-        console.warn("Modelo no disponible, probando otro:", models[mi], "->", models[mi + 1]);
-        mi++;
+    let timedOut = false;
+    for (let step = 0; step < 4; step++) {
+      if (Date.now() > deadline - 8_000) { timedOut = true; break; }
+      let res: Response, result: any;
+      try {
         res = await callGemini();
         result = await res.json();
+        while (!res.ok && mi < models.length) {
+          const msg = String(result?.error?.message || "");
+          if (res.status === 400 && useThinking && /thinking/i.test(msg)) {
+            useThinking = false;
+          } else if (res.status === 404 && mi < models.length - 1) {
+            console.warn("Modelo no disponible:", models[mi], "->", models[mi + 1]);
+            mi++;
+          } else break;
+          res = await callGemini();
+          result = await res.json();
+        }
+      } catch (e) {
+        console.error("Gemini timeout/red", models[mi], (e as Error).name, (e as Error).message);
+        timedOut = true;
+        break;
       }
       if (!res.ok) {
         const model = models[mi];
@@ -303,7 +323,7 @@ Deno.serve(async (req) => {
       const parts: any[] = cand?.content?.parts || [];
       const calls = parts.filter((p) => p.functionCall);
       if (!calls.length) {
-        reply = parts.map((p) => p.text || "").join("").trim();
+        reply = parts.filter((p) => !p.thought).map((p) => p.text || "").join("").trim();
         if (!reply && cand?.finishReason === "SAFETY") reply = "No puedo analizar ese contenido. Por favor agenda una valoración con el dermatólogo.";
         break;
       }
@@ -314,6 +334,15 @@ Deno.serve(async (req) => {
         responses.push({ functionResponse: { name: c.functionCall.name, response: out } });
       }
       contents.push({ role: "user", parts: responses });
+    }
+
+    // Si no hubo texto final pero sí se ejecutaron acciones, se responde con un resumen.
+    if (!reply) {
+      const done = ctx.actions.map((a) => a.type);
+      if (done.includes("appointment")) reply = "Listo, registré tu solicitud de cita. El equipo te confirmará la hora por WhatsApp o llamada.";
+      else if (done.includes("preassessment")) reply = "Listo, envié tu prevaloración al dermatólogo. Te contactaremos con la revisión.";
+      else if (done.includes("products")) reply = "Estos son los productos que tenemos. ¿Quieres que te ayude a elegir según tu tipo de piel?";
+      else if (timedOut) reply = "Estoy tardando más de lo normal en responder. ¿Puedes repetir tu pregunta en un momento? También puedes agendar con el botón **Agendar**.";
     }
 
     return json({
