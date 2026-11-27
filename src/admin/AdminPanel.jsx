@@ -69,9 +69,11 @@ function Login({ session, notify }) {
     e.preventDefault();
     if (!hasSupabase) return notify("Supabase no está configurado.", "error");
     setBusy(true);
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    // "admin" (sin @) equivale al correo admin@urueta.co
+    const login = email.trim().toLowerCase();
+    const { data, error } = await supabase.auth.signInWithPassword({ email: login.includes("@") ? login : `${login}@urueta.co`, password });
     setBusy(false);
-    if (error) return notify("No se pudo iniciar sesión: " + (error.message === "Invalid login credentials" ? "correo o contraseña incorrectos." : error.message), "error");
+    if (error) return notify("No se pudo iniciar sesión: " + (error.message === "Invalid login credentials" ? "usuario o contraseña incorrectos." : error.message), "error");
     if (!isAdminUser(data.user)) {
       await supabase.auth.signOut();
       notify("Esta cuenta no tiene permisos de administrador.", "error");
@@ -87,7 +89,7 @@ function Login({ session, notify }) {
         <h1>Acceso del personal</h1>
         <p>Ingresa con tu cuenta autorizada.</p>
         {session && !isAdminUser(session.user) && <p className="alert">Tu cuenta inició sesión pero no tiene rol de administrador.</p>}
-        <label className="field">Correo<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="username" inputMode="email" /></label>
+        <label className="field">Usuario o correo<input type="text" value={email} onChange={(e) => setEmail(e.target.value)} required autoComplete="username" autoCapitalize="none" autoCorrect="off" spellCheck={false} placeholder="admin" /></label>
         <label className="field">Contraseña<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} required autoComplete="current-password" /></label>
         <button className="btn btn--primary btn--full" disabled={busy}>{busy ? <Loader2 size={18} className="spin" /> : <LockKeyhole size={18} />} Ingresar</button>
       </form>
