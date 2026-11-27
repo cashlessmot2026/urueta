@@ -37,7 +37,7 @@ Desplegar la función y poner la clave de Gemini (de https://aistudio.google.com
 ```bash
 supabase login
 supabase link --project-ref pkxnzpzeazvajsbfrjxy
-supabase secrets set GEMINI_API_KEY=TU_CLAVE GEMINI_MODEL=gemini-2.5-flash
+supabase secrets set GEMINI_API_KEY=TU_CLAVE GEMINI_MODEL=gemini-3.8-flash
 supabase functions deploy gemini-chat --no-verify-jwt
 ```
 O desde el Dashboard: Edge Functions > Deploy a new function > `gemini-chat` (pega `supabase/functions/gemini-chat/index.ts`, desactiva "Verify JWT"), y en Edge Functions > Secrets agrega `GEMINI_API_KEY`.

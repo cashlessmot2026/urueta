@@ -259,29 +259,41 @@ Deno.serve(async (req) => {
     contents.push({ role: "user", parts: userParts });
 
     const ctx: Ctx = { consent, imagePaths, session, content, actions: [] };
-    const model = (Deno.env.get("GEMINI_MODEL") || "").trim().replace(/^models\//, "") || "gemini-2.5-flash";
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+    // Modelo: GEMINI_MODEL si existe; si Google lo retira (404), prueba los siguientes.
+    const envModel = (Deno.env.get("GEMINI_MODEL") || "").trim().replace(/^models\//, "");
+    const models = [...new Set([envModel, "gemini-3.8-flash", "gemini-flash-latest"].filter(Boolean))];
+    let mi = 0;
+    const callGemini = () => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${models[mi]}:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt(site) }] },
+        contents,
+        tools,
+        // Los modelos recientes "piensan" antes de responder: se deja margen de tokens
+        // y la temperatura por defecto que recomienda Google.
+        generationConfig: { maxOutputTokens: 8192 },
+      }),
+    });
 
     let reply = "";
-    for (let step = 0; step < 5; step++) {
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt(site) }] },
-          contents,
-          tools,
-          generationConfig: { temperature: 0.4, maxOutputTokens: 1200 },
-        }),
-      });
-      const result = await res.json();
+    for (let step = 0; step < 6; step++) {
+      let res = await callGemini();
+      let result = await res.json();
+      while (res.status === 404 && mi < models.length - 1) {
+        console.warn("Modelo no disponible, probando otro:", models[mi], "->", models[mi + 1]);
+        mi++;
+        res = await callGemini();
+        result = await res.json();
+      }
       if (!res.ok) {
+        const model = models[mi];
         const detail = String(result?.error?.message || "").slice(0, 300);
         const reason = JSON.stringify(result?.error?.details || "");
         console.error("Gemini error", res.status, model, detail, reason);
         let hint = "Error de Gemini.";
         if (/API_KEY_INVALID|API key not valid/i.test(detail + reason)) hint = "La clave GEMINI_API_KEY no es válida. Revisa el secreto en Supabase.";
-        else if (res.status === 404) hint = `El modelo "${model}" no existe. Borra el secreto GEMINI_MODEL o usa gemini-2.5-flash.`;
+        else if (res.status === 404) hint = `Ningún modelo disponible (${models.join(", ")}). Define GEMINI_MODEL con un modelo vigente.`;
         else if (res.status === 429) hint = "Se agotó la cuota de Gemini. Revisa el plan o espera unos minutos.";
         else if (res.status === 403) hint = "La clave no tiene permiso para la API de Gemini (Generative Language API) o está restringida.";
         else if (/location is not supported|User location/i.test(detail)) hint = "Gemini no está disponible en la región del servidor de Supabase.";
