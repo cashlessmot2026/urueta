@@ -1,0 +1,4 @@
+project_id = "pkxnzpzeazvajsbfrjxy"
+
+[functions.gemini-chat]
+verify_jwt = false
