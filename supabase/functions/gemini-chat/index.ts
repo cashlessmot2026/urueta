@@ -210,7 +210,7 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
   try {
-    const apiKey = Deno.env.get("GEMINI_API_KEY");
+    const apiKey = (Deno.env.get("GEMINI_API_KEY") || "").trim().replace(/^["']|["']$/g, "");
     if (!apiKey) return json({ error: "Falta configurar GEMINI_API_KEY en Supabase Secrets." }, 500);
 
     const body = await req.json();
@@ -259,7 +259,7 @@ Deno.serve(async (req) => {
     contents.push({ role: "user", parts: userParts });
 
     const ctx: Ctx = { consent, imagePaths, session, content, actions: [] };
-    const model = Deno.env.get("GEMINI_MODEL") || "gemini-2.5-flash";
+    const model = (Deno.env.get("GEMINI_MODEL") || "").trim().replace(/^models\//, "") || "gemini-2.5-flash";
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
 
     let reply = "";
@@ -276,8 +276,16 @@ Deno.serve(async (req) => {
       });
       const result = await res.json();
       if (!res.ok) {
-        console.error("Gemini error", res.status, result?.error?.message);
-        return json({ error: "El asistente no está disponible temporalmente." }, 502);
+        const detail = String(result?.error?.message || "").slice(0, 300);
+        const reason = JSON.stringify(result?.error?.details || "");
+        console.error("Gemini error", res.status, model, detail, reason);
+        let hint = "Error de Gemini.";
+        if (/API_KEY_INVALID|API key not valid/i.test(detail + reason)) hint = "La clave GEMINI_API_KEY no es válida. Revisa el secreto en Supabase.";
+        else if (res.status === 404) hint = `El modelo "${model}" no existe. Borra el secreto GEMINI_MODEL o usa gemini-2.5-flash.`;
+        else if (res.status === 429) hint = "Se agotó la cuota de Gemini. Revisa el plan o espera unos minutos.";
+        else if (res.status === 403) hint = "La clave no tiene permiso para la API de Gemini (Generative Language API) o está restringida.";
+        else if (/location is not supported|User location/i.test(detail)) hint = "Gemini no está disponible en la región del servidor de Supabase.";
+        return json({ error: "El asistente no está disponible temporalmente.", code: res.status, hint, detail }, 502);
       }
       const cand = result.candidates?.[0];
       const parts: any[] = cand?.content?.parts || [];
