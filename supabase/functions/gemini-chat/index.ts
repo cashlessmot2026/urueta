@@ -1,62 +1,309 @@
-// Gemini proxy: la clave solo vive en Supabase Secrets, nunca en React.
+// =====================================================================
+// Asistente dermatológico Urueta — Supabase Edge Function + Gemini
+// - La clave de Gemini vive solo en Supabase Secrets (GEMINI_API_KEY).
+// - Usa "function calling" para: consultar productos/inventario, consultar
+//   servicios, agendar citas (presencial/virtual) y registrar prevaloraciones.
+// - Recibe hasta 2 fotos por conversación, las guarda en un bucket PRIVADO
+//   y se las muestra a Gemini para una impresión diagnóstica orientativa
+//   que SIEMPRE revisa un dermatólogo.
+// =====================================================================
+import { createClient } from "npm:@supabase/supabase-js@2";
+
 const cors = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
 
-const SYSTEM = `Eres el asistente de orientación de Urueta Dermatólogo en Colombia.
-Ayudas con información general de servicios, procedimientos, productos disponibles en el consultorio, citas y orientación inicial.
-No hay venta ni envío de productos a domicilio: los productos se consultan en el consultorio o por WhatsApp.
-No eres médico, no diagnostiques, no prescribas, no recomiendes suspender medicamentos ni indiques dosis.
-No afirmes que una lesión es benigna o maligna por texto o fotografía. Explica que una valoración profesional es necesaria.
-Si hay dificultad para respirar, hinchazón de cara/lengua, reacción alérgica grave, fiebre con erupción extensa, dolor intenso, ampollas extensas, infección que empeora rápidamente, sangrado importante o compromiso ocular, indica buscar atención médica urgente o servicios de emergencia.
-No solicites datos innecesarios. Para agendar, indica usar el botón "Agendar cita" o "Valoración virtual" del sitio. No prometas citas confirmadas.
-Sé empático, breve y responde en español. No sustituyes la consulta dermatológica.`;
+const MAX_IMAGES = 2;
+const MAX_IMAGE_B64 = 7_000_000; // ~5 MB binarios
+const ALLOWED_MIME = ["image/jpeg", "image/png", "image/webp"];
+const CONSENT_VERSION = "chat-2026-11-v1";
+
+const db = createClient(
+  Deno.env.get("SUPABASE_URL")!,
+  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || Deno.env.get("SUPABASE_SECRET_KEY")!,
+  { auth: { persistSession: false } },
+);
+
+function todayBogota() {
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "America/Bogota", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+}
+function weekdayBogota() {
+  return new Intl.DateTimeFormat("es-CO", { timeZone: "America/Bogota", weekday: "long" }).format(new Date());
+}
+
+function systemPrompt(site: Record<string, string>) {
+  return `Eres "Asistente Urueta", el asistente virtual con formación en dermatología del centro Urueta Dermatólogo (Colombia).
+Hoy es ${weekdayBogota()} ${todayBogota()} (hora de Colombia). Horario del centro: ${site.hours || "lunes a viernes"}. Dirección: ${site.address || "consultar"}.
+
+TU ROL
+- Hablas como un dermatólogo cercano y claro: explicas en lenguaje sencillo, haces preguntas clínicas pertinentes (tiempo de evolución, síntomas, cambios, antecedentes, tratamientos usados, alergias, embarazo cuando aplique) y das orientación general de cuidado de la piel.
+- Ayudas a: agendar citas presenciales o virtuales, hacer prevaloraciones, analizar fotos, recomendar productos del inventario y consultar disponibilidad.
+- Respondes en español, breve (máximo 6-8 líneas salvo que se pida detalle). Puedes usar viñetas con "- " y **negritas**.
+
+ANÁLISIS DE FOTOS Y DIAGNÓSTICO APROXIMADO
+- Cuando el paciente envíe fotos (máximo 2), descríbelas con terminología dermatológica (tipo de lesión, color, bordes, distribución, tamaño aproximado) y da una **impresión diagnóstica orientativa** con 2-3 diagnósticos diferenciales probables, ordenados por probabilidad.
+- Siempre aclara: "Es una orientación aproximada generada por IA; un dermatólogo de Urueta revisará tu caso y las fotos para confirmarlo." Nunca afirmes con certeza que algo es benigno.
+- En lunares/lesiones pigmentadas aplica criterios ABCDE; si hay asimetría, bordes irregulares, varios colores, >6 mm, cambios o sangrado, recomienda valoración presencial prioritaria.
+- Si la foto no se ve bien, pide otra con buena luz natural, enfocada y con una referencia de tamaño.
+- Después de analizar fotos, ofrece registrar la prevaloración para que el dermatólogo la revise.
+
+LÍMITES DE SEGURIDAD
+- No prescribas medicamentos de fórmula médica (antibióticos orales, isotretinoína, corticoides potentes, etc.) ni des dosis. Puedes mencionar que existen opciones que el dermatólogo evaluará.
+- Productos: solo recomienda productos del inventario de Urueta (usa la herramienta consultar_productos). Si no hay uno adecuado, dilo.
+- URGENCIAS: si hay dificultad para respirar, hinchazón de cara/labios/lengua, fiebre con erupción extensa, ampollas extensas o piel que se desprende, dolor intenso, infección que se extiende rápido, compromiso de ojos o sangrado importante: indica acudir YA a urgencias o llamar al 123. No sigas con agendamiento hasta decir esto.
+- No hay venta ni envío de productos a domicilio. Los productos se adquieren en el consultorio o se consultan por WhatsApp.
+
+AGENDAR CITAS Y PREVALORACIONES
+- Para agendar necesitas: nombre completo, celular, correo, servicio, modalidad (presencial o virtual), fecha preferida (desde hoy, formato AAAA-MM-DD; interpreta "mañana", "el lunes", etc. con la fecha de hoy) y franja (Mañana/Tarde/Cualquiera). Pide los datos que falten de forma natural, de a pocos.
+- Para prevaloración necesitas: nombre, celular, correo, edad, zona del cuerpo, qué nota y desde cuándo, y si hay señales de alarma. Incluye en "impresion_ia" tu análisis (y el de las fotos si las hubo).
+- ANTES de usar agendar_cita o registrar_prevaloracion, muestra un resumen de los datos y pide confirmación explícita ("¿Confirmo?"). Solo llama la herramienta cuando el paciente confirme.
+- La cita queda como SOLICITUD pendiente: el equipo confirma la hora por WhatsApp o llamada. Nunca digas que la hora está confirmada.
+- No pidas número de documento salvo que el paciente quiera darlo.`;
+}
+
+const tools = [{
+  functionDeclarations: [
+    {
+      name: "consultar_productos",
+      description: "Consulta el catálogo e inventario de productos del consultorio (nombre, descripción, precio, unidades disponibles). Úsala para recomendar productos o responder si hay disponibilidad.",
+      parameters: {
+        type: "object",
+        properties: {
+          consulta: { type: "string", description: "Palabras clave: tipo de producto, necesidad o tipo de piel (ej. 'protector solar', 'piel grasa', 'hidratante'). Vacío para listar todo." },
+          solo_disponibles: { type: "boolean", description: "true para devolver solo productos con unidades en stock." },
+        },
+      },
+    },
+    {
+      name: "consultar_servicios",
+      description: "Lista los procedimientos/servicios y los profesionales del centro.",
+    },
+    {
+      name: "agendar_cita",
+      description: "Registra una SOLICITUD de cita (presencial o virtual) después de que el paciente confirmó los datos.",
+      parameters: {
+        type: "object",
+        properties: {
+          modalidad: { type: "string", enum: ["presencial", "virtual"] },
+          nombre: { type: "string" },
+          telefono: { type: "string" },
+          correo: { type: "string" },
+          servicio: { type: "string" },
+          fecha: { type: "string", description: "Fecha preferida AAAA-MM-DD, hoy o posterior." },
+          franja: { type: "string", enum: ["Mañana", "Tarde", "Cualquiera"] },
+          documento: { type: "string" },
+          comentario: { type: "string", description: "Motivo de consulta o resumen breve para el equipo." },
+        },
+        required: ["modalidad", "nombre", "telefono", "correo", "servicio", "fecha", "franja"],
+      },
+    },
+    {
+      name: "registrar_prevaloracion",
+      description: "Registra una prevaloración dermatológica (con las fotos que el paciente haya enviado) para revisión de un dermatólogo, después de que el paciente confirmó los datos.",
+      parameters: {
+        type: "object",
+        properties: {
+          nombre: { type: "string" },
+          telefono: { type: "string" },
+          correo: { type: "string" },
+          edad: { type: "integer" },
+          zona: { type: "string", description: "Zona del cuerpo afectada." },
+          sintomas: { type: "string", description: "Descripción del paciente: qué nota, desde cuándo, síntomas, tratamientos usados." },
+          senales_alarma: { type: "string", enum: ["Sí", "No", "No estoy seguro/a"] },
+          impresion_ia: { type: "string", description: "Tu análisis orientativo: hallazgos, diagnósticos diferenciales probables, nivel de prioridad (baja/media/alta) y recomendación." },
+          servicio: { type: "string" },
+        },
+        required: ["nombre", "telefono", "correo", "zona", "sintomas", "senales_alarma", "impresion_ia"],
+      },
+    },
+  ],
+}];
+
+type Ctx = { consent: boolean; imagePaths: string[]; session: string; content: any; actions: any[] };
+
+const s = (v: unknown, max: number) => String(v ?? "").trim().slice(0, max);
+const emailOk = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e);
+
+async function runTool(name: string, args: any, ctx: Ctx) {
+  const products = (ctx.content?.products || []).filter((p: any) => p.active !== false);
+
+  if (name === "consultar_productos") {
+    const q = s(args?.consulta, 120).toLowerCase();
+    const words = q.split(/\s+/).filter((w: string) => w.length > 2);
+    let list = products.map((p: any) => ({
+      id: p.id, nombre: p.name, descripcion: p.description || "", precio: Number(p.price) || null,
+      unidades: p.stock === undefined || p.stock === "" || p.stock === null ? null : Number(p.stock),
+      image: p.image || "",
+    }));
+    if (words.length) {
+      const scored = list.map((p: any) => ({ p, score: words.filter((w: string) => (p.nombre + " " + p.descripcion).toLowerCase().includes(w)).length }));
+      const hits = scored.filter((x: any) => x.score > 0).sort((a: any, b: any) => b.score - a.score).map((x: any) => x.p);
+      if (hits.length) list = hits; // si no hay coincidencias, devuelve todo para que la IA elija
+    }
+    if (args?.solo_disponibles) list = list.filter((p: any) => p.unidades === null || p.unidades > 0);
+    const out = list.map((p: any) => ({ ...p, disponibilidad: p.unidades === null ? "consultar" : p.unidades > 0 ? (p.unidades <= 3 ? "pocas unidades" : "disponible") : "agotado" }));
+    ctx.actions.push({ type: "products", items: out.slice(0, 6).map((p: any) => ({ id: p.id, name: p.nombre, price: p.precio, availability: p.disponibilidad, image: p.image })) });
+    return { productos: out.map(({ image, ...rest }: any) => rest), nota: "Venta solo en consultorio; no hay domicilios." };
+  }
+
+  if (name === "consultar_servicios") {
+    return {
+      servicios: (ctx.content?.procedures || []).filter((p: any) => p.active !== false).map((p: any) => ({ nombre: p.name, categoria: p.category, descripcion: p.description })),
+      profesionales: (ctx.content?.doctors || []).filter((d: any) => d.active !== false).map((d: any) => ({ nombre: d.name, especialidad: d.specialty })),
+      modalidades: ["Cita presencial en consultorio", "Valoración virtual por videollamada", "Prevaloración por chat con fotos"],
+    };
+  }
+
+  if (!ctx.consent) return { error: "El paciente no ha autorizado el tratamiento de datos. Pídele que acepte la autorización en el chat." };
+
+  if (name === "agendar_cita") {
+    const record = {
+      patient_name: s(args.nombre, 120), phone: s(args.telefono, 30), email: s(args.correo, 160).toLowerCase(),
+      document_number: s(args.documento, 30) || null, service: s(args.servicio, 160),
+      type: args.modalidad === "virtual" ? "virtual" : "in_person", preferred_date: s(args.fecha, 10),
+      preferred_time: ["Mañana", "Tarde", "Cualquiera"].includes(args.franja) ? args.franja : "Cualquiera",
+      message: s(args.comentario, 800) || null, consent: true, consent_text_version: CONSENT_VERSION, source: "chat",
+    };
+    if (!record.patient_name || record.phone.replace(/\D/g, "").length < 7) return { error: "Faltan nombre o un celular válido." };
+    if (!emailOk(record.email)) return { error: "El correo no es válido." };
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(record.preferred_date) || record.preferred_date < todayBogota()) return { error: `La fecha debe ser hoy (${todayBogota()}) o posterior, formato AAAA-MM-DD.` };
+    const { data, error } = await db.from("appointments").insert(record).select("id").single();
+    if (error) { console.error(error); return { error: "No se pudo registrar la cita en el sistema." }; }
+    ctx.actions.push({ type: "appointment", modality: record.type, date: record.preferred_date, time: record.preferred_time, service: record.service });
+    return { ok: true, id: data.id, estado: "solicitud pendiente de confirmación por el equipo" };
+  }
+
+  if (name === "registrar_prevaloracion") {
+    const age = Number.isFinite(Number(args.edad)) ? Math.max(0, Math.min(120, Math.round(Number(args.edad)))) : null;
+    const record = {
+      patient_name: s(args.nombre, 120), phone: s(args.telefono, 30), email: s(args.correo, 160).toLowerCase(),
+      age, body_area: s(args.zona, 120), symptoms: s(args.sintomas, 3000), service: s(args.servicio, 160) || null,
+      red_flags: ["Sí", "No", "No estoy seguro/a"].includes(args.senales_alarma) ? args.senales_alarma : "No estoy seguro/a",
+      ai_assessment: s(args.impresion_ia, 6000), image_paths: ctx.imagePaths, chat_session: ctx.session,
+      consent: true, consent_text_version: CONSENT_VERSION, source: "chat",
+    };
+    if (!record.patient_name || record.phone.replace(/\D/g, "").length < 7) return { error: "Faltan nombre o un celular válido." };
+    if (!emailOk(record.email)) return { error: "El correo no es válido." };
+    if (!record.symptoms) return { error: "Falta la descripción de lo que nota el paciente." };
+    const { data, error } = await db.from("preassessments").insert(record).select("id").single();
+    if (error) { console.error(error); return { error: "No se pudo registrar la prevaloración." }; }
+    ctx.actions.push({ type: "preassessment", images: ctx.imagePaths.length });
+    return { ok: true, id: data.id, fotos_adjuntas: ctx.imagePaths.length, estado: "pendiente de revisión por dermatólogo" };
+  }
+
+  return { error: "Herramienta desconocida" };
+}
+
+function b64ToBytes(b64: string) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
-  if (req.method !== "POST") return new Response("Method not allowed", { status: 405, headers: cors });
+  if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
   try {
     const apiKey = Deno.env.get("GEMINI_API_KEY");
-    if (!apiKey) throw new Error("Falta configurar GEMINI_API_KEY en Supabase Secrets.");
-    const body = await req.json();
-    const message = String(body.message || "").slice(0, 4000);
-    if (!message.trim()) return Response.json({ error: "Mensaje vacío" }, { status: 400, headers: cors });
+    if (!apiKey) return json({ error: "Falta configurar GEMINI_API_KEY en Supabase Secrets." }, 500);
 
-    const history = Array.isArray(body.history) ? body.history.slice(-8) : [];
-    const contents = history.map((item: any) => ({
-      role: item.role === "model" ? "model" : "user",
-      parts: [{ text: String(item.parts?.[0]?.text || "").slice(0, 3000) }]
-    })).filter((x: any) => x.parts[0].text);
-    if (!contents.length || contents[contents.length - 1].role !== "user" ||
-        contents[contents.length - 1].parts[0].text !== message) {
-      contents.push({ role: "user", parts: [{ text: message }] });
+    const body = await req.json();
+    const message = s(body.message, 4000);
+    const session = s(body.session_id, 64).replace(/[^a-zA-Z0-9-]/g, "") || crypto.randomUUID();
+    const consent = body.consent === true;
+    let imagePaths: string[] = Array.isArray(body.image_paths)
+      ? body.image_paths.filter((p: unknown) => typeof p === "string" && p.startsWith(`chat/${session}/`)).slice(0, MAX_IMAGES)
+      : [];
+    const images: { mime: string; data: string }[] = Array.isArray(body.images) ? body.images : [];
+    if (!message && !images.length) return json({ error: "Mensaje vacío" }, 400);
+
+    // ---- Fotos nuevas: validar, guardar en bucket privado y adjuntar a Gemini ----
+    const imageParts: any[] = [];
+    if (images.length) {
+      if (!consent) return json({ error: "Debes aceptar la autorización de datos de salud para enviar fotos." }, 400);
+      if (imagePaths.length + images.length > MAX_IMAGES) return json({ error: `Máximo ${MAX_IMAGES} fotos por conversación.` }, 400);
+      for (const img of images) {
+        const mime = String(img?.mime || "");
+        const data = String(img?.data || "").replace(/^data:[^,]+,/, "");
+        if (!ALLOWED_MIME.includes(mime) || !data || data.length > MAX_IMAGE_B64) return json({ error: "Formato o tamaño de imagen no válido (JPG, PNG o WEBP, máx. 5 MB)." }, 400);
+        const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
+        const path = `chat/${session}/${crypto.randomUUID()}.${ext}`;
+        const { error } = await db.storage.from("clinical-images").upload(path, b64ToBytes(data), { contentType: mime, upsert: false });
+        if (error) { console.error("upload", error); return json({ error: "No se pudo guardar la imagen." }, 500); }
+        imagePaths.push(path);
+        imageParts.push({ inlineData: { mimeType: mime, data } });
+      }
     }
 
+    // ---- Contenido del sitio (productos, servicios, datos de contacto) ----
+    const { data: sc } = await db.from("site_content").select("content").eq("id", "main").maybeSingle();
+    const content = sc?.content?.site ? sc.content : (body.fallback_content || {});
+    const site = content?.site || {};
+
+    // ---- Historial de conversación ----
+    const history = Array.isArray(body.history) ? body.history.slice(-14) : [];
+    const contents: any[] = history
+      .map((m: any) => ({ role: m.role === "model" ? "model" : "user", parts: [{ text: s(m.text ?? m.parts?.[0]?.text, 3000) }] }))
+      .filter((m: any) => m.parts[0].text);
+    // Gemini exige que la conversación empiece con el usuario
+    while (contents.length && contents[0].role !== "user") contents.shift();
+    const userParts: any[] = [...imageParts];
+    const text = message || "Te envío estas fotos de mi piel para que las valores.";
+    userParts.push({ text: imageParts.length ? `${text}\n\n[El paciente adjuntó ${imageParts.length} foto(s). Fotos totales en la conversación: ${imagePaths.length}/${MAX_IMAGES}.]` : text });
+    contents.push({ role: "user", parts: userParts });
+
+    const ctx: Ctx = { consent, imagePaths, session, content, actions: [] };
     const model = Deno.env.get("GEMINI_MODEL") || "gemini-2.5-flash";
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+
+    let reply = "";
+    for (let step = 0; step < 5; step++) {
+      const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
         body: JSON.stringify({
-          system_instruction: { parts: [{ text: SYSTEM }] },
+          systemInstruction: { parts: [{ text: systemPrompt(site) }] },
           contents,
-          generationConfig: { temperature: 0.35, maxOutputTokens: 700 }
-        })
+          tools,
+          generationConfig: { temperature: 0.4, maxOutputTokens: 1200 },
+        }),
+      });
+      const result = await res.json();
+      if (!res.ok) {
+        console.error("Gemini error", res.status, result?.error?.message);
+        return json({ error: "El asistente no está disponible temporalmente." }, 502);
       }
-    );
-    const result = await response.json();
-    if (!response.ok) {
-      console.error("Gemini API error", response.status, result?.error?.message);
-      return Response.json({ error: "El asistente no está disponible temporalmente." }, { status: 502, headers: cors });
+      const cand = result.candidates?.[0];
+      const parts: any[] = cand?.content?.parts || [];
+      const calls = parts.filter((p) => p.functionCall);
+      if (!calls.length) {
+        reply = parts.map((p) => p.text || "").join("").trim();
+        if (!reply && cand?.finishReason === "SAFETY") reply = "No puedo analizar ese contenido. Por favor agenda una valoración con el dermatólogo.";
+        break;
+      }
+      contents.push({ role: "model", parts }); // se reenvían tal cual (incluye firmas de razonamiento)
+      const responses = [];
+      for (const c of calls) {
+        const out = await runTool(c.functionCall.name, c.functionCall.args || {}, ctx);
+        responses.push({ functionResponse: { name: c.functionCall.name, response: out } });
+      }
+      contents.push({ role: "user", parts: responses });
     }
-    const reply = result.candidates?.[0]?.content?.parts?.map((p: any) => p.text || "").join("") || "No pude generar una respuesta.";
-    return Response.json({ reply }, { headers: { ...cors, "Content-Type": "application/json" } });
+
+    return json({
+      reply: reply || "No pude generar una respuesta. ¿Puedes repetirlo?",
+      image_paths: imagePaths,
+      session_id: session,
+      actions: ctx.actions,
+    });
   } catch (error) {
     console.error(error);
-    return Response.json({ error: (error as Error).message || "Error interno" }, { status: 500, headers: cors });
+    return json({ error: "Error interno del asistente." }, 500);
   }
 });

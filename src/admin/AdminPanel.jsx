@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   LayoutDashboard, Home, Megaphone, Stethoscope, Package, Users, CalendarDays, ClipboardList,
   LogOut, Plus, Pencil, Trash2, Save, Upload, Loader2, LockKeyhole, ArrowLeft, RefreshCw,
-  Eye, EyeOff, ShieldCheck, Phone, Mail, Menu,
+  Eye, EyeOff, ShieldCheck, Phone, Mail, Menu, Bot,
 } from "lucide-react";
 import { hasSupabase, isAdminUser, supabase } from "../supabase";
 import { money, uid } from "../content";
@@ -26,7 +26,7 @@ const FIELDS = {
   banners: [["title", "Título"], ["subtitle", "Texto", "textarea"], ["button", "Texto del botón"], ["action", "Acción del botón", "action"], ["image", "Imagen", "image"]],
   procedures: [["name", "Nombre"], ["category", "Categoría"], ["description", "Descripción", "textarea"], ["image", "Imagen", "image"]],
   doctors: [["name", "Nombre"], ["specialty", "Especialidad"], ["credential", "Registro profesional"], ["bio", "Descripción breve", "textarea"], ["image", "Foto", "image"]],
-  products: [["name", "Nombre"], ["description", "Descripción", "textarea"], ["price", "Precio (COP, 0 para ocultar)", "number"], ["image", "Imagen", "image"]],
+  products: [["name", "Nombre"], ["description", "Descripción", "textarea"], ["price", "Precio (COP, 0 para ocultar)", "number"], ["stock", "Unidades en inventario", "stock"], ["image", "Imagen", "image"]],
 };
 const SITE_FIELDS = [
   ["heroTitle", "Título principal"], ["tagline", "Frase sobre el título"], ["heroText", "Descripción principal", "textarea"],
@@ -34,7 +34,7 @@ const SITE_FIELDS = [
   ["phone", "Teléfono"], ["whatsapp", "WhatsApp (con indicativo, ej. 573001234567)"], ["email", "Correo"],
   ["address", "Dirección"], ["mapUrl", "Enlace de Google Maps"], ["hours", "Horario"], ["footer", "Frase del pie de página"],
 ];
-const ACTIONS = [["cita", "Abrir cita presencial"], ["virtual", "Abrir valoración virtual"], ["prevaloracion", "Abrir prevaloración"], ["servicios", "Ir a servicios"], ["productos", "Ir a productos"], ["whatsapp", "Abrir WhatsApp"]];
+const ACTIONS = [["cita", "Abrir cita presencial"], ["virtual", "Abrir valoración virtual"], ["prevaloracion", "Abrir prevaloración"], ["servicios", "Ir a servicios"], ["productos", "Ir a productos"], ["whatsapp", "Abrir WhatsApp"], ["chat", "Abrir asistente dermatológico"]];
 
 const APPT_STATUS = [["pendiente", "Pendiente"], ["confirmada", "Confirmada"], ["atendida", "Atendida"], ["cancelada", "Cancelada"]];
 const PRE_STATUS = [["pendiente", "Pendiente"], ["en_revision", "En revisión"], ["requiere_cita", "Requiere cita"], ["cerrada", "Cerrada"]];
@@ -232,7 +232,7 @@ function AppointmentRow({ row, onUpdate, compact }) {
   return (
     <article className="req">
       <div className="req__main">
-        <b>{row.patient_name}</b>
+        <b>{row.patient_name}{row.source === "chat" && <span className="src-tag">Chat IA</span>}</b>
         <span className="req__meta">{row.type === "virtual" ? "Virtual" : "Presencial"} — {row.service || "Sin servicio"}</span>
         <span className="req__meta">Prefiere {fmtDay(row.preferred_date)}{row.preferred_time ? `, ${row.preferred_time.toLowerCase()}` : ""}</span>
         {!compact && row.message && <p className="req__msg">{row.message}</p>}
@@ -255,7 +255,7 @@ function PreassessmentCard({ row, onUpdate }) {
   return (
     <article className={"pre" + (row.red_flags === "Sí" ? " pre--urgent" : "")}>
       <header>
-        <div><b>{row.patient_name}</b><small>{row.email} — {row.phone}</small></div>
+        <div><b>{row.patient_name}{row.source === "chat" && <span className="src-tag">Chat IA</span>}</b><small>{row.email} — {row.phone}</small></div>
         <small>{fmtDate(row.created_at)}</small>
       </header>
       {row.red_flags === "Sí" && <p className="alert">El paciente reporta señales de alarma.</p>}
@@ -266,12 +266,39 @@ function PreassessmentCard({ row, onUpdate }) {
         <div><dt>Señales de alarma</dt><dd>{row.red_flags}</dd></div>
       </dl>
       <p className="pre__text">{row.symptoms}</p>
+      <ClinicalImages paths={row.image_paths} />
+      {row.ai_assessment && (
+        <div className="pre__ai">
+          <b><Bot size={16} /> Impresión orientativa de la IA (requiere tu revisión)</b>
+          <p>{row.ai_assessment}</p>
+        </div>
+      )}
       <div className="pre__review">
         <label className="field">Estado<StatusSelect value={status} options={PRE_STATUS} onChange={setStatus} /></label>
         <label className="field field--wide">Notas del profesional<textarea rows={3} value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notas internas" /></label>
         <button className="btn btn--primary btn--sm" disabled={!dirty} onClick={() => onUpdate("preassessments", row.id, { status, doctor_notes: notes })}><Save size={16} /> Guardar revisión</button>
       </div>
     </article>
+  );
+}
+
+/** Fotos clínicas: bucket privado, se muestran con enlaces firmados de 1 hora. */
+function ClinicalImages({ paths }) {
+  const [urls, setUrls] = useState([]);
+  useEffect(() => {
+    if (!paths?.length) return;
+    let alive = true;
+    supabase.storage.from("clinical-images").createSignedUrls(paths, 3600).then(({ data }) => {
+      if (alive) setUrls((data || []).map((d) => d.signedUrl).filter(Boolean));
+    });
+    return () => { alive = false; };
+  }, [paths]);
+  if (!paths?.length) return null;
+  return (
+    <div className="pre__imgs">
+      {urls.length === 0 ? <small>Cargando {paths.length} foto(s)…</small> :
+        urls.map((u, i) => <a key={i} href={u} target="_blank" rel="noreferrer"><img src={u} alt={`Foto clínica ${i + 1}`} /></a>)}
+    </div>
   );
 }
 
@@ -289,6 +316,11 @@ function Field({ def, value, onChange, notify }) {
   const [busy, setBusy] = useState(false);
   if (type === "textarea") return <label className="field field--wide">{label}<textarea rows={3} value={value ?? ""} onChange={(e) => onChange(key, e.target.value)} /></label>;
   if (type === "number") return <label className="field">{label}<input type="number" min="0" step="100" value={value ?? 0} onChange={(e) => onChange(key, Number(e.target.value))} /></label>;
+  if (type === "stock") return (
+    <label className="field">{label}
+      <input type="number" min="0" step="1" value={value ?? ""} placeholder="Vacío = no mostrar" onChange={(e) => onChange(key, e.target.value === "" ? "" : Math.max(0, Math.round(Number(e.target.value))))} />
+    </label>
+  );
   if (type === "action") return (
     <label className="field">{label}
       <select value={value || "cita"} onChange={(e) => onChange(key, e.target.value)}>{ACTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select>
@@ -363,7 +395,7 @@ function CollectionEditor({ section, items, onSave, notify }) {
             <div className="manage__txt">
               <b>{title(item)}</b>
               <small>{item.specialty || item.category || item.subtitle || item.description || ""}</small>
-              {section === "products" && Number(item.price) > 0 && <small>{money(item.price)}</small>}
+              {section === "products" && (Number(item.price) > 0 || item.stock !== undefined) && <small>{Number(item.price) > 0 ? money(item.price) : ""}{item.stock !== undefined && item.stock !== "" ? `${Number(item.price) > 0 ? " — " : ""}${item.stock} en inventario` : ""}</small>}
             </div>
             <button className="icon-btn" onClick={() => toggle(item)} aria-label={item.active === false ? "Mostrar" : "Ocultar"} title={item.active === false ? "Mostrar" : "Ocultar"}>{item.active === false ? <EyeOff size={17} /> : <Eye size={17} />}</button>
             <button className="icon-btn" onClick={() => setEditing({ ...item })} aria-label="Editar"><Pencil size={17} /></button>

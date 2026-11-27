@@ -104,3 +104,12 @@ button.stat:hover { box-shadow: inset 0 0 0 1.5px var(--indigo); }
   .image-field__row { flex-direction: column; align-items: stretch; }
   .image-field__row > img, .image-field__empty { width: 100%; height: 140px; }
 }
+
+.src-tag { display: inline-block; margin-left: 8px; vertical-align: 2px; font-size: 11.5px; font-weight: 700; color: var(--indigo); background: #eef0fb; padding: 2px 8px; border-radius: 999px; }
+.pre__imgs { display: flex; gap: 10px; flex-wrap: wrap; }
+.pre__imgs img { width: 160px; height: 160px; object-fit: cover; border-radius: 12px; border: 1px solid var(--line); }
+.pre__imgs small { color: var(--muted); }
+.pre__ai { border-left: 3px solid var(--indigo); background: #f6f6fd; padding: 12px 14px; border-radius: 0 10px 10px 0; }
+.pre__ai b { display: flex; align-items: center; gap: 6px; font-size: 13.5px; color: var(--indigo); margin-bottom: 6px; }
+.pre__ai p { font-size: 14.5px; white-space: pre-wrap; }
+@media (max-width: 600px) { .pre__imgs img { width: calc(50% - 5px); height: auto; aspect-ratio: 1; } }

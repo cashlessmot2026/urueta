@@ -1,7 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import {
   CalendarDays, Video, Menu, X, Phone, MapPin, Clock3, Mail, Home, Sparkles, Users,
-  ShoppingBag, MessageCircle, ClipboardCheck, PhoneCall, Stethoscope, ArrowUpRight,
+  ShoppingBag, MessageCircle, ClipboardCheck, PhoneCall, Stethoscope, ArrowUpRight, Camera,
 } from "lucide-react";
 import { useHashRoute, useSiteContent, useToast } from "./hooks";
 import { money, waLink } from "./content";
@@ -28,6 +28,18 @@ const NAV = [
   ["Productos", "productos"],
   ["Contacto", "contacto"],
 ];
+
+export function openChat(text) {
+  window.dispatchEvent(new CustomEvent("urueta:chat", { detail: { text } }));
+}
+
+function availability(stock) {
+  if (stock === undefined || stock === null || stock === "") return null;
+  const n = Number(stock);
+  if (n <= 0) return ["agotado", "Agotado"];
+  if (n <= 3) return ["pocas-unidades", "Pocas unidades"];
+  return ["disponible", "Disponible"];
+}
 
 function scrollToId(id) {
   document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -72,6 +84,7 @@ export default function App() {
     const a = b.action || "cita";
     if (a === "cita" || a === "virtual" || a === "prevaloracion") openRequest(a);
     else if (a === "whatsapp") window.open(wa, "_blank", "noopener");
+    else if (a === "chat") openChat("");
     else scrollToId(a);
   }
 
@@ -117,6 +130,23 @@ export default function App() {
           </section>
         )}
 
+        <section className="container" aria-label="Asistente dermatológico">
+          <button className="ai-banner" onClick={() => openChat("")}>
+            <span className="ai-banner__copy">
+              <span className="ai-banner__badge"><Stethoscope size={16} /> Asistente dermatológico</span>
+              <span className="ai-banner__title">¿Tienes una duda sobre tu piel? Pregúntale ahora</span>
+              <span className="ai-banner__text">Analiza hasta 2 fotos, te orienta, recomienda productos disponibles y agenda tu cita presencial o virtual. Un dermatólogo revisa cada caso.</span>
+              <span className="btn btn--light ai-banner__btn"><MessageCircle size={18} /> Hablar con el asistente</span>
+            </span>
+            <span className="ai-banner__demo" aria-hidden="true">
+              <span className="demo-bubble demo-bubble--user"><Camera size={14} /> Me salió esta mancha hace un mes</span>
+              <span className="demo-bubble">Por la foto parece una lesión pigmentada plana. Te explico qué revisar y te agendo una valoración.</span>
+              <span className="demo-bubble demo-bubble--user">Sí, para el jueves en la tarde</span>
+              <span className="demo-bubble demo-bubble--ok"><CalendarDays size={14} /> Solicitud de cita registrada</span>
+            </span>
+          </button>
+        </section>
+
         <section className="section container" id="servicios">
           <div className="section__head">
             <h2>Procedimientos y consultas</h2>
@@ -150,7 +180,7 @@ export default function App() {
             <div className="choice">
               <button className="choice__item" onClick={() => openRequest("cita")}><CalendarDays size={26} /><span><b>Cita presencial</b><small>En el consultorio</small></span></button>
               <button className="choice__item" onClick={() => openRequest("virtual")}><Video size={26} /><span><b>Valoración virtual</b><small>Por videollamada</small></span></button>
-              <button className="choice__item" onClick={() => openRequest("prevaloracion")}><ClipboardCheck size={26} /><span><b>Cuéntanos tu caso</b><small>Lo revisa un dermatólogo</small></span></button>
+              <button className="choice__item" onClick={() => openChat("Quiero hacer una prevaloración con fotos de mi piel")}><Camera size={26} /><span><b>Prevaloración con fotos</b><small>Con el asistente, revisada por un dermatólogo</small></span></button>
             </div>
           </div>
         </section>
@@ -183,7 +213,8 @@ export default function App() {
             <div className="container">
               <div className="section__head">
                 <h2>Productos recomendados</h2>
-                <p>Disponibles en el consultorio. Pregúntanos cuál es el indicado para tu tipo de piel.</p>
+                <p>Disponibles en el consultorio. Pregúntale al asistente cuál es el indicado para tu tipo de piel.</p>
+                <button className="btn btn--outline btn--sm section__cta" onClick={() => openChat("¿Qué producto me recomiendas para mi tipo de piel?")}><MessageCircle size={17} /> Pedir recomendación</button>
               </div>
               <div className="products">
                 {products.map((p) => (
@@ -194,6 +225,7 @@ export default function App() {
                       <p>{p.description}</p>
                       <div className="product__foot">
                         {Number(p.price) > 0 && <strong>{money(p.price)}</strong>}
+                        {availability(p.stock) && <span className={"avail avail--" + availability(p.stock)[0]}>{availability(p.stock)[1]}</span>}
                         <a className="text-btn" href={waLink(site.whatsapp, `Hola, quiero información sobre el producto: ${p.name}`)} target="_blank" rel="noreferrer">Consultar <ArrowUpRight size={16} /></a>
                       </div>
                     </div>
@@ -239,7 +271,7 @@ export default function App() {
       </footer>
 
       <a className="fab fab--wa" href={wa} target="_blank" rel="noreferrer" aria-label="Escribir por WhatsApp"><WhatsAppIcon /></a>
-      <ChatWidget onAction={openRequest} whatsappHref={wa} />
+      <ChatWidget onAction={openRequest} whatsappHref={wa} whatsapp={site.whatsapp} content={content} />
 
       <nav className="tabbar" aria-label="Accesos rápidos">
         <a href="#inicio"><Home size={21} /><small>Inicio</small></a>
@@ -276,6 +308,10 @@ function Hero({ site, onBook, onVirtual }) {
             <button className="btn btn--primary btn--lg" onClick={onBook}><CalendarDays size={19} /> {site.heroButton || "Agendar cita"}</button>
             <button className="btn btn--outline btn--lg" onClick={onVirtual}><Video size={19} /> Valoración virtual</button>
           </div>
+          <button className="ai-cta" onClick={() => openChat("Quiero que valores fotos de mi piel")}>
+            <span className="ai-cta__icon"><Camera size={20} /></span>
+            <span><b>Envía 2 fotos de tu piel al asistente</b><small>Recibe una orientación inmediata que luego revisa un dermatólogo</small></span>
+          </button>
           <ul className="hero__facts">
             <li><Stethoscope size={18} /> Atención por especialistas</li>
             <li><Video size={18} /> Presencial y virtual</li>

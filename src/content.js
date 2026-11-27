@@ -34,9 +34,9 @@ export const seed = {
     { id: "d3", name: "Dra. Laura Torres", specialty: "Dermatóloga", credential: "Registro profesional por completar", bio: "Valoración personalizada.", image: img("photo-1594824476967-48c8b964273f", 500), active: true },
   ],
   products: [
-    { id: "pr1", name: "Limpiador facial", description: "Cuidado diario para piel sensible.", price: 65000, image: img("photo-1608248543803-ba4f8c70ae0b", 600), active: true },
-    { id: "pr2", name: "Protector solar", description: "Protección amplia para uso diario.", price: 89000, image: img("photo-1556229010-6c3f2c9ca5f8", 600), active: true },
-    { id: "pr3", name: "Crema hidratante", description: "Refuerza la barrera cutánea.", price: 72000, image: img("photo-1601049541289-9b1b7bbbfe19", 600), active: true },
+    { id: "pr1", name: "Limpiador facial", description: "Cuidado diario para piel sensible.", price: 65000, stock: 12, image: img("photo-1608248543803-ba4f8c70ae0b", 600), active: true },
+    { id: "pr2", name: "Protector solar", description: "Protección amplia para uso diario.", price: 89000, stock: 2, image: img("photo-1556229010-6c3f2c9ca5f8", 600), active: true },
+    { id: "pr3", name: "Crema hidratante", description: "Refuerza la barrera cutánea.", price: 72000, stock: 8, image: img("photo-1601049541289-9b1b7bbbfe19", 600), active: true },
   ],
 };
 
