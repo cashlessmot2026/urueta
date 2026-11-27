@@ -205,6 +205,27 @@ function b64ToBytes(b64: string) {
   return bytes;
 }
 
+// ---- Modelos: el principal y respaldos rápidos si tarda o Google lo retira ----
+const FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest"];
+function modelList() {
+  const env = (Deno.env.get("GEMINI_MODEL") || "").trim().replace(/^models\//, "");
+  return [...new Set([env, ...FALLBACK_MODELS].filter(Boolean))];
+}
+const THINKING = ["minimal", "low", null]; // de más rápido a por defecto
+
+async function gemini(apiKey: string, model: string, payload: any, think: string | null, timeoutMs: number) {
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
+    signal: AbortSignal.timeout(timeoutMs),
+    body: JSON.stringify({
+      ...payload,
+      generationConfig: { maxOutputTokens: 2048, ...(think ? { thinkingConfig: { thinkingLevel: think } } : {}) },
+    }),
+  });
+  return { res, result: await res.json().catch(() => ({})) };
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
@@ -214,6 +235,20 @@ Deno.serve(async (req) => {
     if (!apiKey) return json({ error: "Falta configurar GEMINI_API_KEY en Supabase Secrets." }, 500);
 
     const body = await req.json();
+
+    if (body.diag === true) {
+      const out = [];
+      for (const m of modelList()) {
+        const t0 = Date.now();
+        try {
+          const { res, result } = await gemini(apiKey, m, { contents: [{ role: "user", parts: [{ text: "Responde solo: ok" }] }] }, "minimal", 25_000);
+          out.push({ model: m, status: res.status, ms: Date.now() - t0, error: res.ok ? undefined : String(result?.error?.message || "").slice(0, 200) });
+        } catch (e) {
+          out.push({ model: m, status: "timeout", ms: Date.now() - t0, error: (e as Error).message });
+        }
+      }
+      return json({ diag: out });
+    }
     const message = s(body.message, 4000);
     const session = s(body.session_id, 64).replace(/[^a-zA-Z0-9-]/g, "") || crypto.randomUUID();
     const consent = body.consent === true;
@@ -259,53 +294,46 @@ Deno.serve(async (req) => {
     contents.push({ role: "user", parts: userParts });
 
     const ctx: Ctx = { consent, imagePaths, session, content, actions: [] };
-    // Modelo: GEMINI_MODEL si existe; si Google lo retira (404), prueba los siguientes.
-    const envModel = (Deno.env.get("GEMINI_MODEL") || "").trim().replace(/^models\//, "");
-    const models = [...new Set([envModel, "gemini-3.8-flash", "gemini-flash-latest"].filter(Boolean))];
-    let mi = 0;
-    // Razonamiento bajo = respuestas rápidas. Si el modelo no acepta el parámetro, se quita.
-    let useThinking = true;
+    const models = modelList();
+    let mi = 0;   // modelo actual (se mantiene el que funcione)
+    let ti = 0;   // nivel de razonamiento actual
     // Supabase corta la función a los ~150 s: se responde siempre antes de 110 s.
     const deadline = Date.now() + 110_000;
-    const callGemini = () => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${models[mi]}:generateContent`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      signal: AbortSignal.timeout(Math.max(5_000, Math.min(45_000, deadline - Date.now()))),
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: systemPrompt(site) }] },
-        contents,
-        tools,
-        generationConfig: {
-          maxOutputTokens: 2048,
-          ...(useThinking ? { thinkingConfig: { thinkingLevel: "low" } } : {}),
-        },
-      }),
-    });
+    const payload = () => ({ systemInstruction: { parts: [{ text: systemPrompt(site) }] }, contents, tools });
 
     let reply = "";
     let timedOut = false;
+    let sigStripped = false;
     for (let step = 0; step < 4; step++) {
-      if (Date.now() > deadline - 8_000) { timedOut = true; break; }
-      let res: Response, result: any;
-      try {
-        res = await callGemini();
-        result = await res.json();
-        while (!res.ok && mi < models.length) {
-          const msg = String(result?.error?.message || "");
-          if (res.status === 400 && useThinking && /thinking/i.test(msg)) {
-            useThinking = false;
-          } else if (res.status === 404 && mi < models.length - 1) {
-            console.warn("Modelo no disponible:", models[mi], "->", models[mi + 1]);
-            mi++;
-          } else break;
-          res = await callGemini();
-          result = await res.json();
+      let res: Response | null = null, result: any = null;
+      // Intenta hasta obtener respuesta: cambia de razonamiento si no se acepta,
+      // y de modelo si tarda más de 25 s o no existe.
+      while (true) {
+        const left = deadline - Date.now();
+        if (left < 6_000) { timedOut = true; break; }
+        const last = mi >= models.length - 1;
+        const t0 = Date.now();
+        try {
+          ({ res, result } = await gemini(apiKey, models[mi], payload(), THINKING[ti], last ? left - 2_000 : Math.min(25_000, left - 2_000)));
+          console.log("Gemini", models[mi], THINKING[ti], res.status, Date.now() - t0, "ms");
+        } catch (e) {
+          console.error("Gemini lento", models[mi], (e as Error).name, Date.now() - t0, "ms");
+          if (last) { timedOut = true; break; }
+          mi++; ti = 0; continue;
         }
-      } catch (e) {
-        console.error("Gemini timeout/red", models[mi], (e as Error).name, (e as Error).message);
-        timedOut = true;
+        if (res.ok) break;
+        const msg = String(result?.error?.message || "");
+        if (res.status === 400 && /thinking/i.test(msg) && ti < THINKING.length - 1) { ti++; continue; }
+        if (res.status === 400 && /signature/i.test(msg) && !sigStripped) {
+          // Al cambiar de modelo, las firmas de razonamiento del anterior no sirven
+          sigStripped = true;
+          for (const c of contents) for (const p of c.parts) { delete p.thoughtSignature; delete p.thought_signature; }
+          continue;
+        }
+        if ((res.status === 404 || res.status === 429 || res.status >= 500) && !last) { mi++; ti = 0; continue; }
         break;
       }
+      if (timedOut || !res) break;
       if (!res.ok) {
         const model = models[mi];
         const detail = String(result?.error?.message || "").slice(0, 300);
