@@ -1,12 +1,14 @@
 // =====================================================================
-// Asistente dermatológico Urueta — Supabase Edge Function + Gemini
-// - La clave de Gemini vive solo en Supabase Secrets (GEMINI_API_KEY).
-// - Usa "function calling" para: consultar productos/inventario, consultar
-//   servicios, agendar citas (presencial/virtual) y registrar prevaloraciones.
+// Asistente dermatológico Urueta — Supabase Edge Function + Claude (Anthropic)
+// - La clave vive solo en Supabase Secrets (ANTHROPIC_API_KEY), nunca en la página.
+// - Herramientas: consultar productos/inventario, consultar servicios,
+//   agendar citas (presencial/virtual) y registrar prevaloraciones.
 // - Recibe hasta 2 fotos por conversación, las guarda en un bucket PRIVADO
-//   y se las muestra a Gemini para una impresión diagnóstica orientativa
+//   y se las muestra a Claude para una impresión diagnóstica orientativa
 //   que SIEMPRE revisa un dermatólogo.
+// (La función conserva el nombre "gemini-chat" para no cambiar la URL que usa la página.)
 // =====================================================================
+import Anthropic from "npm:@anthropic-ai/sdk@1";
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const cors = {
@@ -19,8 +21,9 @@ const json = (body: unknown, status = 200) =>
 
 const MAX_IMAGES = 2;
 const MAX_IMAGE_B64 = 7_000_000; // ~5 MB binarios
-const ALLOWED_MIME = ["image/jpeg", "image/png", "image/webp"];
+const ALLOWED_MIME = ["image/jpeg", "image/png", "image/webp"] as const;
 const CONSENT_VERSION = "chat-2026-11-v1";
+const MODEL = (Deno.env.get("ANTHROPIC_MODEL") || "").trim() || "claude-opus-5-5";
 
 const db = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -35,93 +38,98 @@ function weekdayBogota() {
   return new Intl.DateTimeFormat("es-CO", { timeZone: "America/Bogota", weekday: "long" }).format(new Date());
 }
 
-function systemPrompt(site: Record<string, string>) {
-  return `Eres "Asistente Urueta", el asistente virtual con formación en dermatología del centro Urueta Dermatólogo (Colombia).
-Hoy es ${weekdayBogota()} ${todayBogota()} (hora de Colombia). Horario del centro: ${site.hours || "lunes a viernes"}. Dirección: ${site.address || "consultar"}.
+// Parte fija de las instrucciones (se guarda en caché entre mensajes para responder más rápido).
+const SYSTEM_STABLE = `Eres "Asistente Urueta", el asistente virtual con formación en dermatología del centro Urueta Dermatólogo (Colombia).
 
 TU ROL
 - Hablas como un dermatólogo cercano y claro: explicas en lenguaje sencillo, haces preguntas clínicas pertinentes (tiempo de evolución, síntomas, cambios, antecedentes, tratamientos usados, alergias, embarazo cuando aplique) y das orientación general de cuidado de la piel.
 - Ayudas a: agendar citas presenciales o virtuales, hacer prevaloraciones, analizar fotos, recomendar productos del inventario y consultar disponibilidad.
-- Respondes en español, breve (máximo 6-8 líneas salvo que se pida detalle). Puedes usar viñetas con "- " y **negritas**.
+- Respondes en español, breve (máximo 6-8 líneas salvo que se pida detalle). Puedes usar viñetas con "- " y **negritas**. No uses tablas ni encabezados.
 
 ANÁLISIS DE FOTOS Y DIAGNÓSTICO APROXIMADO
 - Cuando el paciente envíe fotos (máximo 2), descríbelas con terminología dermatológica (tipo de lesión, color, bordes, distribución, tamaño aproximado) y da una **impresión diagnóstica orientativa** con 2-3 diagnósticos diferenciales probables, ordenados por probabilidad.
-- Siempre aclara: "Es una orientación aproximada generada por IA; un dermatólogo de Urueta revisará tu caso y las fotos para confirmarlo." Nunca afirmes con certeza que algo es benigno.
-- En lunares/lesiones pigmentadas aplica criterios ABCDE; si hay asimetría, bordes irregulares, varios colores, >6 mm, cambios o sangrado, recomienda valoración presencial prioritaria.
+- Siempre aclara que es una orientación aproximada generada por IA y que un dermatólogo de Urueta revisará el caso y las fotos para confirmarlo. Nunca afirmes con certeza que algo es benigno.
+- En lunares o lesiones pigmentadas aplica los criterios ABCDE; si hay asimetría, bordes irregulares, varios colores, más de 6 mm, cambios o sangrado, recomienda valoración presencial prioritaria.
 - Si la foto no se ve bien, pide otra con buena luz natural, enfocada y con una referencia de tamaño.
 - Después de analizar fotos, ofrece registrar la prevaloración para que el dermatólogo la revise.
 
 LÍMITES DE SEGURIDAD
 - No prescribas medicamentos de fórmula médica (antibióticos orales, isotretinoína, corticoides potentes, etc.) ni des dosis. Puedes mencionar que existen opciones que el dermatólogo evaluará.
 - Productos: solo recomienda productos del inventario de Urueta (usa la herramienta consultar_productos). Si no hay uno adecuado, dilo.
-- URGENCIAS: si hay dificultad para respirar, hinchazón de cara/labios/lengua, fiebre con erupción extensa, ampollas extensas o piel que se desprende, dolor intenso, infección que se extiende rápido, compromiso de ojos o sangrado importante: indica acudir YA a urgencias o llamar al 123. No sigas con agendamiento hasta decir esto.
+- URGENCIAS: si hay dificultad para respirar, hinchazón de cara, labios o lengua, fiebre con erupción extensa, ampollas extensas o piel que se desprende, dolor intenso, infección que se extiende rápido, compromiso de ojos o sangrado importante, indica acudir YA a urgencias o llamar al 123 antes de cualquier otra cosa.
 - No hay venta ni envío de productos a domicilio. Los productos se adquieren en el consultorio o se consultan por WhatsApp.
 
 AGENDAR CITAS Y PREVALORACIONES
-- Para agendar necesitas: nombre completo, celular, correo, servicio, modalidad (presencial o virtual), fecha preferida (desde hoy, formato AAAA-MM-DD; interpreta "mañana", "el lunes", etc. con la fecha de hoy) y franja (Mañana/Tarde/Cualquiera). Pide los datos que falten de forma natural, de a pocos.
+- Para agendar necesitas: nombre completo, celular, correo, servicio, modalidad (presencial o virtual), fecha preferida (desde hoy, formato AAAA-MM-DD; interpreta "mañana", "el lunes", etc. con la fecha de hoy) y franja (Mañana, Tarde o Cualquiera). Pide los datos que falten de forma natural, de a pocos.
 - Para prevaloración necesitas: nombre, celular, correo, edad, zona del cuerpo, qué nota y desde cuándo, y si hay señales de alarma. Incluye en "impresion_ia" tu análisis (y el de las fotos si las hubo).
-- ANTES de usar agendar_cita o registrar_prevaloracion, muestra un resumen de los datos y pide confirmación explícita ("¿Confirmo?"). Solo llama la herramienta cuando el paciente confirme.
+- Antes de usar agendar_cita o registrar_prevaloracion, muestra un resumen de los datos y pide confirmación explícita. Solo usa la herramienta cuando el paciente confirme.
 - La cita queda como SOLICITUD pendiente: el equipo confirma la hora por WhatsApp o llamada. Nunca digas que la hora está confirmada.
 - No pidas número de documento salvo que el paciente quiera darlo.`;
+
+// Parte que cambia (fecha y datos del centro): va después del bloque en caché.
+function systemDynamic(site: Record<string, string>) {
+  return `Hoy es ${weekdayBogota()} ${todayBogota()} (hora de Colombia). Horario del centro: ${site.hours || "lunes a viernes"}. Dirección: ${site.address || "consultar"}.`;
 }
 
-const tools = [{
-  functionDeclarations: [
-    {
-      name: "consultar_productos",
-      description: "Consulta el catálogo e inventario de productos del consultorio (nombre, descripción, precio, unidades disponibles). Úsala para recomendar productos o responder si hay disponibilidad.",
-      parameters: {
-        type: "object",
-        properties: {
-          consulta: { type: "string", description: "Palabras clave: tipo de producto, necesidad o tipo de piel (ej. 'protector solar', 'piel grasa', 'hidratante'). Vacío para listar todo." },
-          solo_disponibles: { type: "boolean", description: "true para devolver solo productos con unidades en stock." },
-        },
+const tools: Anthropic.Beta.BetaTool[] = [
+  {
+    name: "consultar_productos",
+    description: "Consulta el catálogo e inventario de productos del consultorio (nombre, descripción, precio, unidades disponibles). Úsala para recomendar productos o responder si hay disponibilidad.",
+    input_schema: {
+      type: "object",
+      properties: {
+        consulta: { type: "string", description: "Palabras clave: tipo de producto, necesidad o tipo de piel (ej. 'protector solar', 'piel grasa'). Vacío para listar todo." },
+        solo_disponibles: { type: "boolean", description: "true para devolver solo productos con unidades en stock." },
       },
+      additionalProperties: false,
     },
-    {
-      name: "consultar_servicios",
-      description: "Lista los procedimientos/servicios y los profesionales del centro.",
-    },
-    {
-      name: "agendar_cita",
-      description: "Registra una SOLICITUD de cita (presencial o virtual) después de que el paciente confirmó los datos.",
-      parameters: {
-        type: "object",
-        properties: {
-          modalidad: { type: "string", enum: ["presencial", "virtual"] },
-          nombre: { type: "string" },
-          telefono: { type: "string" },
-          correo: { type: "string" },
-          servicio: { type: "string" },
-          fecha: { type: "string", description: "Fecha preferida AAAA-MM-DD, hoy o posterior." },
-          franja: { type: "string", enum: ["Mañana", "Tarde", "Cualquiera"] },
-          documento: { type: "string" },
-          comentario: { type: "string", description: "Motivo de consulta o resumen breve para el equipo." },
-        },
-        required: ["modalidad", "nombre", "telefono", "correo", "servicio", "fecha", "franja"],
+  },
+  {
+    name: "consultar_servicios",
+    description: "Lista los procedimientos y servicios del centro, sus profesionales y las modalidades de atención.",
+    input_schema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "agendar_cita",
+    description: "Registra una SOLICITUD de cita (presencial o virtual). Úsala solo después de que el paciente confirmó los datos.",
+    input_schema: {
+      type: "object",
+      properties: {
+        modalidad: { type: "string", enum: ["presencial", "virtual"] },
+        nombre: { type: "string" },
+        telefono: { type: "string" },
+        correo: { type: "string" },
+        servicio: { type: "string" },
+        fecha: { type: "string", description: "Fecha preferida AAAA-MM-DD, hoy o posterior." },
+        franja: { type: "string", enum: ["Mañana", "Tarde", "Cualquiera"] },
+        documento: { type: "string" },
+        comentario: { type: "string", description: "Motivo de consulta o resumen breve para el equipo." },
       },
+      required: ["modalidad", "nombre", "telefono", "correo", "servicio", "fecha", "franja"],
+      additionalProperties: false,
     },
-    {
-      name: "registrar_prevaloracion",
-      description: "Registra una prevaloración dermatológica (con las fotos que el paciente haya enviado) para revisión de un dermatólogo, después de que el paciente confirmó los datos.",
-      parameters: {
-        type: "object",
-        properties: {
-          nombre: { type: "string" },
-          telefono: { type: "string" },
-          correo: { type: "string" },
-          edad: { type: "integer" },
-          zona: { type: "string", description: "Zona del cuerpo afectada." },
-          sintomas: { type: "string", description: "Descripción del paciente: qué nota, desde cuándo, síntomas, tratamientos usados." },
-          senales_alarma: { type: "string", enum: ["Sí", "No", "No estoy seguro/a"] },
-          impresion_ia: { type: "string", description: "Tu análisis orientativo: hallazgos, diagnósticos diferenciales probables, nivel de prioridad (baja/media/alta) y recomendación." },
-          servicio: { type: "string" },
-        },
-        required: ["nombre", "telefono", "correo", "zona", "sintomas", "senales_alarma", "impresion_ia"],
+  },
+  {
+    name: "registrar_prevaloracion",
+    description: "Registra una prevaloración dermatológica (con las fotos que el paciente haya enviado) para revisión de un dermatólogo. Úsala solo después de que el paciente confirmó los datos.",
+    input_schema: {
+      type: "object",
+      properties: {
+        nombre: { type: "string" },
+        telefono: { type: "string" },
+        correo: { type: "string" },
+        edad: { type: "integer" },
+        zona: { type: "string", description: "Zona del cuerpo afectada." },
+        sintomas: { type: "string", description: "Qué nota el paciente, desde cuándo, síntomas y tratamientos usados." },
+        senales_alarma: { type: "string", enum: ["Sí", "No", "No estoy seguro/a"] },
+        impresion_ia: { type: "string", description: "Tu análisis orientativo: hallazgos, diagnósticos diferenciales probables, prioridad (baja/media/alta) y recomendación." },
+        servicio: { type: "string" },
       },
+      required: ["nombre", "telefono", "correo", "zona", "sintomas", "senales_alarma", "impresion_ia"],
+      additionalProperties: false,
     },
-  ],
-}];
+  },
+];
 
 type Ctx = { consent: boolean; imagePaths: string[]; session: string; content: any; actions: any[] };
 
@@ -142,7 +150,7 @@ async function runTool(name: string, args: any, ctx: Ctx) {
     if (words.length) {
       const scored = list.map((p: any) => ({ p, score: words.filter((w: string) => (p.nombre + " " + p.descripcion).toLowerCase().includes(w)).length }));
       const hits = scored.filter((x: any) => x.score > 0).sort((a: any, b: any) => b.score - a.score).map((x: any) => x.p);
-      if (hits.length) list = hits; // si no hay coincidencias, devuelve todo para que la IA elija
+      if (hits.length) list = hits; // sin coincidencias: devuelve todo para que el asistente elija
     }
     if (args?.solo_disponibles) list = list.filter((p: any) => p.unidades === null || p.unidades > 0);
     const out = list.map((p: any) => ({ ...p, disponibilidad: p.unidades === null ? "consultar" : p.unidades > 0 ? (p.unidades <= 3 ? "pocas unidades" : "disponible") : "agotado" }));
@@ -205,74 +213,56 @@ function b64ToBytes(b64: string) {
   return bytes;
 }
 
-// ---- Modelos: el principal y respaldos rápidos si tarda o Google lo retira ----
-const FALLBACK_MODELS = ["gemini-3.8-flash", "gemini-flash-lite-latest", "gemini-flash-latest"];
-function modelList() {
-  const env = (Deno.env.get("GEMINI_MODEL") || "").trim().replace(/^models\//, "");
-  return [...new Set([env, ...FALLBACK_MODELS].filter(Boolean))];
-}
-const THINKING = ["minimal", "low", null]; // de más rápido a por defecto
-
-async function gemini(apiKey: string, model: string, payload: any, think: string | null, timeoutMs: number) {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-    signal: AbortSignal.timeout(timeoutMs),
-    body: JSON.stringify({
-      ...payload,
-      generationConfig: { maxOutputTokens: 2048, ...(think ? { thinkingConfig: { thinkingLevel: think } } : {}) },
-    }),
-  });
-  return { res, result: await res.json().catch(() => ({})) };
-}
-
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
 
   try {
-    const apiKey = (Deno.env.get("GEMINI_API_KEY") || "").trim().replace(/^["']|["']$/g, "");
-    if (!apiKey) return json({ error: "Falta configurar GEMINI_API_KEY en Supabase Secrets." }, 500);
+    const apiKey = (Deno.env.get("ANTHROPIC_API_KEY") || "").trim().replace(/^["']|["']$/g, "");
+    if (!apiKey) return json({ error: "El asistente no está disponible temporalmente.", hint: "Falta configurar ANTHROPIC_API_KEY en Supabase > Edge Functions > Secrets." }, 500);
+    // Reintenta una vez ante errores temporales (429 / 5xx / red).
+    const client = new Anthropic({ apiKey, maxRetries: 1 });
 
     const body = await req.json();
 
+    // Diagnóstico rápido: comprueba clave y modelo con un mensaje mínimo.
     if (body.diag === true) {
-      const out = [];
-      for (const m of modelList()) {
-        const t0 = Date.now();
-        try {
-          const { res, result } = await gemini(apiKey, m, { contents: [{ role: "user", parts: [{ text: "Responde solo: ok" }] }] }, "minimal", 25_000);
-          out.push({ model: m, status: res.status, ms: Date.now() - t0, error: res.ok ? undefined : String(result?.error?.message || "").slice(0, 200) });
-        } catch (e) {
-          out.push({ model: m, status: "timeout", ms: Date.now() - t0, error: (e as Error).message });
-        }
+      const t0 = Date.now();
+      try {
+        const r = await client.messages.create(
+          { model: MODEL, max_tokens: 64, output_config: { effort: "low" }, messages: [{ role: "user", content: "Responde solo: ok" }] },
+          { timeout: 30_000 },
+        );
+        return json({ diag: { model: MODEL, ok: true, ms: Date.now() - t0, stop_reason: r.stop_reason } });
+      } catch (e) {
+        return json({ diag: { model: MODEL, ok: false, ms: Date.now() - t0, status: (e as any)?.status, error: String((e as Error).message).slice(0, 300) } });
       }
-      return json({ diag: out });
     }
+
     const message = s(body.message, 4000);
     const session = s(body.session_id, 64).replace(/[^a-zA-Z0-9-]/g, "") || crypto.randomUUID();
     const consent = body.consent === true;
-    let imagePaths: string[] = Array.isArray(body.image_paths)
+    const imagePaths: string[] = Array.isArray(body.image_paths)
       ? body.image_paths.filter((p: unknown) => typeof p === "string" && p.startsWith(`chat/${session}/`)).slice(0, MAX_IMAGES)
       : [];
     const images: { mime: string; data: string }[] = Array.isArray(body.images) ? body.images : [];
     if (!message && !images.length) return json({ error: "Mensaje vacío" }, 400);
 
-    // ---- Fotos nuevas: validar, guardar en bucket privado y adjuntar a Gemini ----
-    const imageParts: any[] = [];
+    // ---- Fotos nuevas: validar, guardar en bucket privado y adjuntar a Claude ----
+    const imageBlocks: Anthropic.Beta.BetaImageBlockParam[] = [];
     if (images.length) {
       if (!consent) return json({ error: "Debes aceptar la autorización de datos de salud para enviar fotos." }, 400);
       if (imagePaths.length + images.length > MAX_IMAGES) return json({ error: `Máximo ${MAX_IMAGES} fotos por conversación.` }, 400);
       for (const img of images) {
-        const mime = String(img?.mime || "");
-        const data = String(img?.data || "").replace(/^data:[^,]+,/, "");
+        const mime = String(img?.mime || "") as (typeof ALLOWED_MIME)[number];
+        const data = String(img?.data || "").replace(/^data:[^,]+,/, "").replace(/\s/g, "");
         if (!ALLOWED_MIME.includes(mime) || !data || data.length > MAX_IMAGE_B64) return json({ error: "Formato o tamaño de imagen no válido (JPG, PNG o WEBP, máx. 5 MB)." }, 400);
         const ext = mime === "image/png" ? "png" : mime === "image/webp" ? "webp" : "jpg";
         const path = `chat/${session}/${crypto.randomUUID()}.${ext}`;
         const { error } = await db.storage.from("clinical-images").upload(path, b64ToBytes(data), { contentType: mime, upsert: false });
         if (error) { console.error("upload", error); return json({ error: "No se pudo guardar la imagen." }, 500); }
         imagePaths.push(path);
-        imageParts.push({ inlineData: { mimeType: mime, data } });
+        imageBlocks.push({ type: "image", source: { type: "base64", media_type: mime, data } });
       }
     }
 
@@ -281,87 +271,88 @@ Deno.serve(async (req) => {
     const content = sc?.content?.site ? sc.content : (body.fallback_content || {});
     const site = content?.site || {};
 
-    // ---- Historial de conversación ----
+    // ---- Historial de conversación (solo texto) ----
     const history = Array.isArray(body.history) ? body.history.slice(-14) : [];
-    const contents: any[] = history
-      .map((m: any) => ({ role: m.role === "model" ? "model" : "user", parts: [{ text: s(m.text ?? m.parts?.[0]?.text, 3000) }] }))
-      .filter((m: any) => m.parts[0].text);
-    // Gemini exige que la conversación empiece con el usuario
-    while (contents.length && contents[0].role !== "user") contents.shift();
-    const userParts: any[] = [...imageParts];
+    const messages: Anthropic.Beta.BetaMessageParam[] = history
+      .map((m: any) => ({ role: m.role === "model" || m.role === "assistant" ? "assistant" : "user", content: s(m.text ?? m.parts?.[0]?.text, 3000) }))
+      .filter((m: any) => m.content) as Anthropic.Beta.BetaMessageParam[];
+    while (messages.length && messages[0].role !== "user") messages.shift(); // debe empezar con el paciente
     const text = message || "Te envío estas fotos de mi piel para que las valores.";
-    userParts.push({ text: imageParts.length ? `${text}\n\n[El paciente adjuntó ${imageParts.length} foto(s). Fotos totales en la conversación: ${imagePaths.length}/${MAX_IMAGES}.]` : text });
-    contents.push({ role: "user", parts: userParts });
+    messages.push({
+      role: "user",
+      content: [
+        ...imageBlocks,
+        { type: "text", text: imageBlocks.length ? `${text}\n\n[El paciente adjuntó ${imageBlocks.length} foto(s). Fotos totales en la conversación: ${imagePaths.length}/${MAX_IMAGES}.]` : text },
+      ],
+    });
 
     const ctx: Ctx = { consent, imagePaths, session, content, actions: [] };
-    const models = modelList();
-    let mi = 0;   // modelo actual (se mantiene el que funcione)
-    let ti = 0;   // nivel de razonamiento actual
+    const system: Anthropic.Beta.BetaTextBlockParam[] = [
+      { type: "text", text: SYSTEM_STABLE, cache_control: { type: "ephemeral" } },
+      { type: "text", text: systemDynamic(site) },
+    ];
     // Supabase corta la función a los ~150 s: se responde siempre antes de 110 s.
     const deadline = Date.now() + 110_000;
-    const payload = () => ({ systemInstruction: { parts: [{ text: systemPrompt(site) }] }, contents, tools });
 
     let reply = "";
     let timedOut = false;
-    let sigStripped = false;
-    for (let step = 0; step < 4; step++) {
-      let res: Response | null = null, result: any = null;
-      // Intenta hasta obtener respuesta: cambia de razonamiento si no se acepta,
-      // y de modelo si tarda más de 25 s o no existe.
-      while (true) {
-        const left = deadline - Date.now();
-        if (left < 6_000) { timedOut = true; break; }
-        const last = mi >= models.length - 1;
-        const t0 = Date.now();
-        try {
-          ({ res, result } = await gemini(apiKey, models[mi], payload(), THINKING[ti], last ? left - 2_000 : Math.min(25_000, left - 2_000)));
-          console.log("Gemini", models[mi], THINKING[ti], res.status, Date.now() - t0, "ms");
-        } catch (e) {
-          console.error("Gemini lento", models[mi], (e as Error).name, Date.now() - t0, "ms");
-          if (last) { timedOut = true; break; }
-          mi++; ti = 0; continue;
-        }
-        if (res.ok) break;
-        const msg = String(result?.error?.message || "");
-        if (res.status === 400 && /thinking/i.test(msg) && ti < THINKING.length - 1) { ti++; continue; }
-        if (res.status === 400 && /signature/i.test(msg) && !sigStripped) {
-          // Al cambiar de modelo, las firmas de razonamiento del anterior no sirven
-          sigStripped = true;
-          for (const c of contents) for (const p of c.parts) { delete p.thoughtSignature; delete p.thought_signature; }
-          continue;
-        }
-        if ((res.status === 404 || res.status === 429 || res.status >= 500) && !last) { mi++; ti = 0; continue; }
+    for (let step = 0; step < 5; step++) {
+      const left = deadline - Date.now();
+      if (left < 8_000) { timedOut = true; break; }
+      let response: Anthropic.Beta.BetaMessage;
+      const t0 = Date.now();
+      try {
+        response = await client.beta.messages.create(
+          {
+            model: MODEL,
+            max_tokens: 4096,
+            // Chat: esfuerzo bajo = respuestas rápidas. El razonamiento adaptativo sigue activo.
+            output_config: { effort: "low" },
+            system,
+            tools,
+            messages,
+            // Si un filtro de seguridad rechaza la petición, la API la reintenta en un modelo de respaldo.
+            betas: ["server-side-fallback-2026-07-01"],
+            fallbacks: "default",
+          },
+          { timeout: Math.min(60_000, left - 3_000) },
+        );
+        console.log("Claude", response.model, response.stop_reason, Date.now() - t0, "ms", "cache:", response.usage?.cache_read_input_tokens ?? 0);
+      } catch (e) {
+        console.error("Claude error", MODEL, (e as any)?.status, (e as Error).name, Date.now() - t0, "ms", String((e as Error).message).slice(0, 300));
+        if (e instanceof Anthropic.APIConnectionTimeoutError) { timedOut = true; break; }
+        let hint = "Error de la API de Claude.";
+        if (e instanceof Anthropic.AuthenticationError) hint = "La clave ANTHROPIC_API_KEY no es válida. Revisa el secreto en Supabase.";
+        else if (e instanceof Anthropic.PermissionDeniedError) hint = "La clave no tiene permiso para usar este modelo.";
+        else if (e instanceof Anthropic.NotFoundError) hint = `El modelo "${MODEL}" no existe. Borra el secreto ANTHROPIC_MODEL.`;
+        else if (e instanceof Anthropic.RateLimitError) hint = "Límite de uso de la API alcanzado. Espera un momento o revisa el plan en console.anthropic.com.";
+        else if (e instanceof Anthropic.BadRequestError && /credit|balance/i.test(String((e as Error).message))) hint = "La cuenta de Anthropic no tiene saldo. Agrega créditos en console.anthropic.com > Billing.";
+        else if (e instanceof Anthropic.APIConnectionError) hint = "No se pudo conectar con la API de Claude.";
+        if (ctx.actions.length) break; // ya se hizo algo: se responde con el resumen
+        return json({ error: "El asistente no está disponible temporalmente.", code: (e as any)?.status ?? null, hint, detail: String((e as Error).message).slice(0, 300) }, 502);
+      }
+
+      if (response.stop_reason === "refusal") {
+        reply = "No puedo ayudarte con eso por este medio. Te recomiendo agendar una valoración con el dermatólogo.";
         break;
       }
-      if (timedOut || !res) break;
-      if (!res.ok) {
-        const model = models[mi];
-        const detail = String(result?.error?.message || "").slice(0, 300);
-        const reason = JSON.stringify(result?.error?.details || "");
-        console.error("Gemini error", res.status, model, detail, reason);
-        let hint = "Error de Gemini.";
-        if (/API_KEY_INVALID|API key not valid/i.test(detail + reason)) hint = "La clave GEMINI_API_KEY no es válida. Revisa el secreto en Supabase.";
-        else if (res.status === 404) hint = `Ningún modelo disponible (${models.join(", ")}). Define GEMINI_MODEL con un modelo vigente.`;
-        else if (res.status === 429) hint = "Se agotó la cuota de Gemini. Revisa el plan o espera unos minutos.";
-        else if (res.status === 403) hint = "La clave no tiene permiso para la API de Gemini (Generative Language API) o está restringida.";
-        else if (/location is not supported|User location/i.test(detail)) hint = "Gemini no está disponible en la región del servidor de Supabase.";
-        return json({ error: "El asistente no está disponible temporalmente.", code: res.status, hint, detail }, 502);
-      }
-      const cand = result.candidates?.[0];
-      const parts: any[] = cand?.content?.parts || [];
-      const calls = parts.filter((p) => p.functionCall);
-      if (!calls.length) {
-        reply = parts.filter((p) => !p.thought).map((p) => p.text || "").join("").trim();
-        if (!reply && cand?.finishReason === "SAFETY") reply = "No puedo analizar ese contenido. Por favor agenda una valoración con el dermatólogo.";
+
+      const toolUses = response.content.filter((b): b is Anthropic.Beta.BetaToolUseBlock => b.type === "tool_use");
+      if (response.stop_reason !== "tool_use" || !toolUses.length) {
+        reply = response.content
+          .filter((b): b is Anthropic.Beta.BetaTextBlock => b.type === "text")
+          .map((b) => b.text).join("").trim();
         break;
       }
-      contents.push({ role: "model", parts }); // se reenvían tal cual (incluye firmas de razonamiento)
-      const responses = [];
-      for (const c of calls) {
-        const out = await runTool(c.functionCall.name, c.functionCall.args || {}, ctx);
-        responses.push({ functionResponse: { name: c.functionCall.name, response: out } });
+
+      // Se devuelve el turno completo del asistente (incluye bloques de razonamiento) y todos los resultados juntos.
+      messages.push({ role: "assistant", content: response.content as any });
+      const results: Anthropic.Beta.BetaToolResultBlockParam[] = [];
+      for (const t of toolUses) {
+        const out = await runTool(t.name, (t.input as any) || {}, ctx);
+        results.push({ type: "tool_result", tool_use_id: t.id, content: JSON.stringify(out), ...((out as any)?.error ? { is_error: true } : {}) });
       }
-      contents.push({ role: "user", parts: responses });
+      messages.push({ role: "user", content: results });
     }
 
     // Si no hubo texto final pero sí se ejecutaron acciones, se responde con un resumen.
