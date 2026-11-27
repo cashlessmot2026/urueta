@@ -26,23 +26,23 @@ Sitio público instalable (Android, iPhone y PC) con citas presenciales, valorac
 ### Asistente dermatológico con IA
 Ejecuta también `supabase/migrations/002_chatbot_dermatologico.sql` (en la carpeta raíz: `urueta-supabase-chatbot.sql`). Crea el bucket **privado** `clinical-images` para las fotos, y agrega a las prevaloraciones las columnas de fotos y del análisis de la IA.
 
-El asistente (Claude con herramientas) puede:
+El asistente (Gemini con herramientas) puede:
 - Orientar con conocimientos de dermatología y hacer preguntas clínicas.
 - Recibir **hasta 2 fotos** por conversación (se reducen en el teléfono a 1280 px), guardarlas en privado y dar una **impresión diagnóstica aproximada** con diagnósticos diferenciales. Todo queda pendiente de revisión por un dermatólogo.
 - Registrar la **prevaloración** con las fotos y el análisis; el dermatólogo la ve en el panel > Prevaloraciones.
 - **Agendar citas presenciales o virtuales**: pide los datos, los confirma con el paciente y crea la solicitud (aparece en el panel con la etiqueta "Chat IA").
 - **Consultar el inventario y sugerir productos**: usa el campo "Unidades en inventario" de cada producto (panel > Productos).
 
-Desplegar la función y poner la clave de Claude (de https://console.anthropic.com > API Keys):
+Desplegar la función y poner la clave de Gemini (de https://aistudio.google.com/apikey):
 ```bash
 supabase login
 supabase link --project-ref pkxnzpzeazvajsbfrjxy
-supabase secrets set ANTHROPIC_API_KEY=TU_CLAVE
+supabase secrets set GEMINI_API_KEY=TU_CLAVE GEMINI_MODEL=gemini-3.5-flash
 supabase functions deploy gemini-chat --no-verify-jwt
 ```
-O desde el Dashboard: Edge Functions > `gemini-chat` > Code (pega `supabase/functions/gemini-chat/index.ts`, "Verify JWT" desactivado), y en Edge Functions > Secrets agrega `ANTHROPIC_API_KEY`. La función conserva el nombre `gemini-chat` para no cambiar la URL de la página, pero usa Claude (`claude-opus-5-5`; se puede cambiar con el secreto opcional `ANTHROPIC_MODEL`).
+O desde el Dashboard: Edge Functions > Deploy a new function > `gemini-chat` (pega `supabase/functions/gemini-chat/index.ts`, desactiva "Verify JWT"), y en Edge Functions > Secrets agrega `GEMINI_API_KEY`.
 
-Sin la función desplegada, el chat responde con un mensaje que invita a agendar o escribir por WhatsApp. La clave de Anthropic **nunca** va en el código de la página.
+Sin la función desplegada, el chat responde con un mensaje que invita a agendar o escribir por WhatsApp. La clave de Gemini **nunca** va en el código de la página.
 
 ## 2. Desarrollo local
 ```bash

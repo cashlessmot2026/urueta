@@ -48,6 +48,8 @@ function RichText({ text }) {
     seg.startsWith("**") && seg.endsWith("**") ? <b key={k + "-" + i}>{seg.slice(2, -2)}</b> : <React.Fragment key={k + "-" + i}>{seg}</React.Fragment>);
   const flush = (k) => { if (list.length) { out.push(<ul key={"ul" + k}>{list}</ul>); list = []; } };
   lines.forEach((line, i) => {
+    const h = line.match(/^\s*#{1,6}\s+(.*)/);
+    if (h) { flush(i); out.push(<p key={i}><b>{h[1].replace(/\*\*/g, "")}</b></p>); return; }
     const m = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.*)/);
     if (m) list.push(<li key={i}>{inline(m[1], i)}</li>);
     else { flush(i); if (line.trim()) out.push(<p key={i}>{inline(line, i)}</p>); }
@@ -200,7 +202,7 @@ export default function ChatWidget({ onAction, whatsappHref, whatsapp, content }
 
         {!consent ? (
           <div className="chat__consent">
-            <p>Para orientarte, tus mensajes y fotos se procesan con inteligencia artificial (Claude, de Anthropic). Las fotos se guardan de forma privada y solo las ve el equipo médico de Urueta. La orientación de la IA es aproximada y <b>no reemplaza la consulta</b>. En una urgencia, acude a un servicio médico o llama al 123.</p>
+            <p>Para orientarte, tus mensajes y fotos se procesan con inteligencia artificial (Google Gemini). Las fotos se guardan de forma privada y solo las ve el equipo médico de Urueta. La orientación de la IA es aproximada y <b>no reemplaza la consulta</b>. En una urgencia, acude a un servicio médico o llama al 123.</p>
             <label className="consent consent--chat">
               <input type="checkbox" checked={agree} onChange={(e) => setAgree(e.target.checked)} />
               <span>Autorizo a Urueta Dermatólogo a tratar mis datos personales, de salud y mis fotos para orientarme, agendar mi atención y que un dermatólogo revise mi caso (Ley 1581 de 2012).</span>
